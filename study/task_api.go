@@ -166,9 +166,33 @@ func (app *TaskAPI) CreateTask(c *gin.Context) {
 	}
 
 	mapStudyID2Code := GetStudyIDsByAssignRequest(ta2, *app.studyStore)
+
+	// Build set of existing (studyID|assigneeID|type) to prevent duplicates
+	existingSet := make(map[string]bool)
+	app.taskStore.Query(nil,
+		fmt.Sprintf("project_id.keyword:%s", ta2.ProjectID),
+		0, 10000, "", nil,
+		func(tasks []Task, es entities.ESReturn) {
+			for _, t := range tasks {
+				key := t.StudyID + "|" + t.AssigneeID + "|" + t.Type
+				existingSet[key] = true
+			}
+		})
+
 	for assignType, assignees := range ta2.AssigneeIDs {
 		tasks, err := DistributeTask(mapStudyID2Code, ta2, app.idGenerator, assignees,
 			ta2.ProjectID, authInfo.ID, assignType)
+
+		// Filter out tasks that already exist
+		filtered := make([]Task, 0, len(tasks))
+		for i := range tasks {
+			key := tasks[i].StudyID + "|" + tasks[i].AssigneeID + "|" + tasks[i].Type
+			if !existingSet[key] {
+				filtered = append(filtered, tasks[i])
+				existingSet[key] = true
+			}
+		}
+		tasks = filtered
 		if err != nil {
 			utils.LogError(err)
 			resp.ErrorCode = constants.ServerInvalidData
@@ -244,6 +268,12 @@ func (app *TaskAPI) SetManyAnnotations(c *gin.Context) {
 
 	annotations := setManyBody.Annotations
 	taskComment := setManyBody.Comment
+
+	if len(annotations) > 0 && authInfo == nil {
+		resp.ErrorCode = constants.ServerFailed
+		c.JSON(http.StatusUnauthorized, resp)
+		return
+	}
 
 	err = app.taskStore.Update(Task{ID: taskID}, kvStr2Inf{"comment": taskComment})
 	if err != nil {
@@ -356,6 +386,12 @@ func (app *TaskAPI) SetManyAnnotationsV2(c *gin.Context) {
 	annotations := setManyBody.Annotations
 	taskComment := setManyBody.Comment
 
+	if len(annotations) > 0 && authInfo == nil {
+		resp.ErrorCode = constants.ServerFailed
+		c.JSON(http.StatusUnauthorized, resp)
+		return
+	}
+
 	err = app.taskStore.Update(Task{ID: taskID}, kvStr2Inf{"comment": taskComment})
 	if err != nil {
 		utils.LogError(err)
@@ -385,12 +421,14 @@ func (app *TaskAPI) SetManyAnnotationsV2(c *gin.Context) {
 					a.CreatorID = authInfo.ID
 
 					if a.Type != constants.AntnType3DBox {
-						labelID := a.LabelIDs[0]
-						l, _, err := app.labelStore.Get(nil, fmt.Sprintf("_id:%s", labelID))
-						if err == nil {
-							objectID, err := getObjectIDFromUID(a, l.Scope, *app.objectStore)
+						if len(a.LabelIDs) > 0 {
+							labelID := a.LabelIDs[0]
+							l, _, err := app.labelStore.Get(nil, fmt.Sprintf("_id:%s", labelID))
 							if err == nil {
-								a.ObjectID = objectID
+								objectID, err := getObjectIDFromUID(a, l.Scope, *app.objectStore)
+								if err == nil {
+									a.ObjectID = objectID
+								}
 							}
 						}
 					} else {
@@ -469,14 +507,23 @@ func getObjectIDFromUID(a annotation.Annotation, objectType string, objectES obj
 		break
 	}
 
-	if strings.Contains(uid, projectID) {
-		uid = strings.ReplaceAll(uid, projectID, "")
-		uid = uid[1:]
+	if projectID != "" {
+		prefix := projectID + "_"
+		if strings.HasPrefix(uid, prefix) {
+			uid = strings.TrimPrefix(uid, prefix)
+		}
+	}
+
+	if uid == "" {
+		return "", fmt.Errorf("uid is empty")
 	}
 
 	o, _, err := objectES.Get(nil, fmt.Sprintf("project_id:%s AND type.keyword:%s AND meta.%s.keyword:%s", projectID, objectType, keySearch, uid))
 	if err != nil {
 		return "", err
+	}
+	if o == nil {
+		return "", fmt.Errorf("object not found")
 	}
 	// utils.LogInfo("%s %s %s", uid, keySearch, uid)
 	return o.ID, nil

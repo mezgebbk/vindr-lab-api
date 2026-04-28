@@ -89,8 +89,7 @@ func (store *AnnotationES) GetSlice(queries map[string][]string, qs string, from
 		es.Search.WithPretty(),
 	)
 	if err != nil {
-		log.Fatalf("Error getting response: %s", err)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("Error getting response: %s", err)
 	}
 	defer res.Body.Close()
 
@@ -224,7 +223,7 @@ func (store *AnnotationES) BulkCreate(objects []Annotation) error {
 		//
 		data, err := json.Marshal(object)
 		if err != nil {
-			log.Fatalf("Cannot encode %s: %s", object.ID, err)
+			return fmt.Errorf("Cannot encode %s: %s", object.ID, err)
 		}
 
 		// Append newline to the data payload
@@ -244,15 +243,14 @@ func (store *AnnotationES) BulkCreate(objects []Annotation) error {
 
 			res, err = es.Bulk(bytes.NewReader(buf.Bytes()), es.Bulk.WithIndex(indexName), es.Bulk.WithRefresh("true"))
 			if err != nil {
-				log.Fatalf("Failure indexing batch %d: %s", currBatch, err)
-				return err
+				return fmt.Errorf("Failure indexing batch %d: %s", currBatch, err)
 			}
 			// If the whole request failed, print error and mark all documents as failed
 			//
 			if res.IsError() {
 				numErrors += numItems
 				if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
-					log.Fatalf("Failure to to parse response body: %s", err)
+					log.Printf("Failure to parse response body: %s", err)
 				} else {
 					log.Printf("Error: [%d] %s: %s",
 						res.StatusCode,
@@ -264,7 +262,7 @@ func (store *AnnotationES) BulkCreate(objects []Annotation) error {
 				//
 			} else {
 				if err := json.NewDecoder(res.Body).Decode(&blk); err != nil {
-					log.Fatalf("Failure to to parse response body: %s", err)
+					log.Printf("Failure to parse response body: %s", err)
 				} else {
 					for _, d := range blk.Items {
 						// ... so for any HTTP status above 201 ...
@@ -307,6 +305,7 @@ func (store *AnnotationES) BulkCreate(objects []Annotation) error {
 			dur.Truncate(time.Millisecond),
 			humanize.Comma(int64(1000.0/float64(dur/time.Millisecond)*float64(numIndexed))),
 		)
+		return fmt.Errorf("Indexed with %d errors out of %d documents", numErrors, numIndexed+numErrors)
 	} else {
 		utils.LogDebug("Sucessfuly indexed [%s] documents in %s (%s docs/sec)",
 			humanize.Comma(int64(numIndexed)),
@@ -316,11 +315,18 @@ func (store *AnnotationES) BulkCreate(objects []Annotation) error {
 	return nil
 }
 
+// ErrAnnotationNotFound is returned when updating/deleting a document that
+// does not exist in Elasticsearch. Callers should translate this to HTTP 404.
+var ErrAnnotationNotFound = fmt.Errorf("annotation not found")
+
 // Update function
 func (store *AnnotationES) Update(antn Annotation, update map[string]interface{}) error {
 	_, esReturn, err := store.Get(nil, fmt.Sprintf("_id:%s", antn.ID))
 	if err != nil {
 		return err
+	}
+	if esReturn == nil || len(esReturn.Hits.Hits) == 0 {
+		return ErrAnnotationNotFound
 	}
 	indexName := esReturn.Hits.Hits[0].Index
 

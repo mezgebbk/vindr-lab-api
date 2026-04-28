@@ -22,6 +22,7 @@ COPY ./project ./project
 COPY ./study ./study
 COPY ./utils ./utils
 COPY ./session ./session
+COPY ./report ./report
 
 RUN go build -o bin main.go
 
@@ -33,5 +34,6 @@ WORKDIR  /opt/app
 COPY --from=build /opt/app/bin /opt/app/bin
 COPY ./templates ./templates
 COPY ./mappings ./mappings
+COPY ./conf ./conf
 
 CMD ["./bin"]

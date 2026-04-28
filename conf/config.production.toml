@@ -1,6 +1,9 @@
 [webserver]
 port = 8088
 api_key="YOUR_API_KEY"
+# Explicit CORS allowlist — wildcard "*" is rejected at startup.
+# Populate with the production origins of every UI that calls this API.
+allowed_origins = ["https://YOUR_PACS_DOMAIN", "https://YOUR_VIEWER_DOMAIN"]
 
 [elasticsearch]
 uris = ["YOUR_ES_URI"]
@@ -26,9 +29,40 @@ master_realm = "master"
 app_realm = "YOUR_REALM"
 admin_username = "YOUR_KEYCLOAK_USERNAME"
 admin_password = "YOUR_KEYCLOAK_PASSWORD"
+# Set to true ONLY for development with self-signed certs.
+# Production must use a trusted CA and leave this false.
+tls_skip_verify = false
 
+# Legacy single-Orthanc block.  Still used when [tenants] is empty (Phase 8 fallback).
+# Remove this block once all users have hospital_id set in Keycloak and
+# the [tenants.*] section below is populated.
 [orthanc]
 uri = "YOUR_ORTHANC_URI"
+
+# ── Multi-hospital tenant routing ─────────────────────────────────────────────
+# Add one [tenants.<hospital_id>] block per hospital you onboard.
+# The hospital_id value here must exactly match the hospital_id user attribute
+# set in Keycloak for each user at that hospital.
+#
+# SECURITY: Never commit real credentials here.
+# Inject orthanc_user and orthanc_password via environment variables:
+#   TENANTS__AYDER__ORTHANC_USER=svc_account
+#   TENANTS__AYDER__ORTHANC_PASSWORD=<secret from vault>
+#
+# [tenants.ayder]
+# orthanc_uri      = "http://orthanc-ayder:8042"
+# orthanc_user     = "YOUR_SVC_ACCOUNT"
+# orthanc_password = "YOUR_SECRET"
+#
+# [tenants.adama]
+# orthanc_uri      = "http://orthanc-adama:8042"
+# orthanc_user     = "YOUR_SVC_ACCOUNT"
+# orthanc_password = "YOUR_SECRET"
+#
+# [tenants.mekelle]
+# orthanc_uri      = "http://orthanc-mekelle:8042"
+# orthanc_user     = "YOUR_SVC_ACCOUNT"
+# orthanc_password = "YOUR_SECRET"
 
 [redis]
 uri = "YOUR_REDIS_URI"

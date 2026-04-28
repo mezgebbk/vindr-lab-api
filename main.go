@@ -15,6 +15,7 @@ import (
 	"vindr-lab-api/label_group"
 	"vindr-lab-api/object"
 	"vindr-lab-api/project"
+	"vindr-lab-api/report"
 	"vindr-lab-api/session"
 	"vindr-lab-api/stats"
 	"vindr-lab-api/study"
@@ -79,12 +80,48 @@ func main() {
 	route := gin.Default()
 	logger := newLogger()
 
+	// CORS: read explicit origin allowlist from config.  A wildcard combined
+	// with AllowCredentials is both a spec violation and a CSRF/data-exfil
+	// vector — never accept "*" in production.  Set webserver.allowed_origins
+	// in the TOML config (or WEBSERVER__ALLOWED_ORIGINS env var) to a
+	// comma-separated list, or webserver.allowed_origins as a TOML array.
+	allowedOrigins := viper.GetStringSlice("webserver.allowed_origins")
+	if len(allowedOrigins) == 0 {
+		raw := viper.GetString("webserver.allowed_origins")
+		if raw != "" {
+			for _, o := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(o); trimmed != "" {
+					allowedOrigins = append(allowedOrigins, trimmed)
+				}
+			}
+		}
+	}
+	if len(allowedOrigins) == 0 {
+		if env == "production" {
+			log.Fatal("webserver.allowed_origins must be configured in production")
+		}
+		// Development fallback — common local origins only.
+		allowedOrigins = []string{
+			"http://localhost:3000",
+			"http://localhost:8080",
+			"http://127.0.0.1:3000",
+			"http://127.0.0.1:8080",
+		}
+		utils.LogInfo("CORS: using development default origins %v", allowedOrigins)
+	}
+	for _, o := range allowedOrigins {
+		if o == "*" {
+			log.Fatal("webserver.allowed_origins must not contain '*' — wildcard with credentials is unsafe")
+		}
+	}
+
 	route.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{"*"},
-		AllowMethods:     []string{"POST", "PUT", "GET", "DELETE"},
-		AllowHeaders:     []string{"Access-Control-Allow-Headers", "Origin", "Accept", "X-Requested-With", "Content-Type", "Authorization"},
+		AllowOrigins:     allowedOrigins,
+		AllowMethods:     []string{"POST", "PUT", "GET", "DELETE", "OPTIONS"},
+		AllowHeaders:     []string{"Origin", "Accept", "X-Requested-With", "Content-Type", "Authorization"},
 		ExposeHeaders:    []string{"Content-Length"},
 		AllowCredentials: true,
+		MaxAge:           12 * time.Hour,
 	}))
 
 	var esAddresses []string
@@ -114,7 +151,54 @@ func main() {
 	// Create a new lock client.
 	lockerRedis := redislock.New(clientRedis)
 
-	orthancClient := study.NewStudyOrthanC(viper.GetString("orthanc.uri"))
+	// Build per-hospital Orthanc tenant routers.
+	//
+	// Configuration (in config.production.toml or environment variable overrides):
+	//
+	//   [tenants.ayder]
+	//   orthanc_uri      = "http://orthanc-ayder:8042"
+	//   orthanc_user     = "svc_account"
+	//   orthanc_password = "SECRET"   # inject via env: TENANTS__AYDER__ORTHANC_PASSWORD
+	//
+	// During the single-hospital phase you may keep the legacy [orthanc] block
+	// as a fallback by mapping it to a single tenant here:
+	tenantConfigs := viper.GetStringMap("tenants")
+	studyTenants := make(map[string]study.TenantConfig)
+	reportTenants := make(map[string]report.ReportTenantConfig)
+
+	if len(tenantConfigs) > 0 {
+		// Multi-tenant: read from [tenants.*] config blocks.
+		for hospitalID := range tenantConfigs {
+			base := "tenants." + hospitalID
+			studyTenants[hospitalID] = study.TenantConfig{
+				OrthancURI:      viper.GetString(base + ".orthanc_uri"),
+				OrthancUser:     viper.GetString(base + ".orthanc_user"),
+				OrthancPassword: viper.GetString(base + ".orthanc_password"),
+			}
+			reportTenants[hospitalID] = report.ReportTenantConfig{
+				OrthancURI:      viper.GetString(base + ".orthanc_uri"),
+				OrthancUser:     viper.GetString(base + ".orthanc_user"),
+				OrthancPassword: viper.GetString(base + ".orthanc_password"),
+			}
+		}
+	} else {
+		// Single-hospital fallback: use the legacy [orthanc] block.
+		// Set hospital_id = "default" in Keycloak for all users during this phase.
+		const defaultTenantID = "default"
+		studyTenants[defaultTenantID] = study.TenantConfig{
+			OrthancURI:      viper.GetString("orthanc.uri"),
+			OrthancUser:     viper.GetString("orthanc.user"),
+			OrthancPassword: viper.GetString("orthanc.password"),
+		}
+		reportTenants[defaultTenantID] = report.ReportTenantConfig{
+			OrthancURI:      viper.GetString("orthanc.uri"),
+			OrthancUser:     viper.GetString("orthanc.user"),
+			OrthancPassword: viper.GetString("orthanc.password"),
+		}
+	}
+
+	studyTenantRouter := study.NewTenantRouter(studyTenants)
+	reportTenantRouter := report.NewReportTenantRouter(reportTenants)
 	idGenerator := helper.NewIDGenerator(viper.GetString("id_generator.uri"))
 
 	// route.Use(mw.WrapAuthInfo(logger))
@@ -130,9 +214,25 @@ func main() {
 	labelGroupStore := label_group.NewLabelGroupStore(es, viper.GetString("elasticsearch.label_group_index_prefix"), logger)
 	taskStore := study.NewTaskStore(es, viper.GetString("elasticsearch.task_index_prefix"), logger)
 
+	// WL-1: Study-assignment ES store (dual-write target during WL-2/3,
+	// will become source of truth in WL-4).  Index alias defaults to a
+	// sensible name if config is missing so existing deployments do not
+	// fail closed during the rollout.
+	assignmentIndexAlias := viper.GetString("elasticsearch.study_assignment_index_alias")
+	if assignmentIndexAlias == "" {
+		assignmentIndexAlias = "vinlab_study_assignments"
+	}
+	assignmentStore := study.NewAssignmentStore(es, assignmentIndexAlias, "es_template_study_assignment", logger)
+
 	//put template
 	utils.LogError(antnStore.PutMapping())
 	utils.LogError(antnStore.PutIndexTemplate())
+	if err := assignmentStore.PutIndexTemplate(); err != nil {
+		utils.LogError(err) // non-fatal: template may already exist
+	}
+	if err := assignmentStore.EnsureIndex(); err != nil {
+		utils.LogError(err) // non-fatal: index may already exist
+	}
 
 	kc := &keycloak.KeycloakConfig{
 		MasterRealm:   viper.GetString("keycloak.master_realm"),
@@ -160,7 +260,7 @@ func main() {
 	labelAPI := annotation.NewLabelAPI(labelStore, antnStore, projectStore, logger)
 	labelAPI.InitRoute(route, "labels")
 
-	studyAPI := study.NewStudyAPI(studyStore, taskStore, projectStore, objectStore, orthancClient, logger)
+	studyAPI := study.NewStudyAPI(studyStore, taskStore, projectStore, objectStore, studyTenantRouter, assignmentStore, logger)
 	studyAPI.InitRoute(route, "studies")
 
 	projectAPI := project.NewProjectAPI(projectStore, logger)
@@ -186,6 +286,9 @@ func main() {
 
 	accountAPI := account.NewAccountAPI(keycloakStore, logger)
 	accountAPI.InitRoute(route, "accounts")
+
+	reportAPI := report.NewReportAPI(reportTenantRouter, logger)
+	reportAPI.InitRoute(route, "reports")
 
 	route.Run("0.0.0.0:" + viper.GetString("webserver.port"))
 }

@@ -72,8 +72,14 @@ func (antn *Annotation) IsValidData() bool {
 	antnType := antn.Type
 	switch antnType {
 	case constants.AntnTypeBox, constants.AntnTypePolygon:
+		if antn.Data == nil {
+			return false
+		}
 
-		objects := antn.Data.([]interface{})
+		objects, ok := antn.Data.([]interface{})
+		if !ok {
+			return false
+		}
 		points := make([]Point2D, 0)
 
 		for _, v := range objects {
@@ -82,7 +88,13 @@ func (antn *Annotation) IsValidData() bool {
 				return false
 			}
 
-			point := Point2D{X: pair["x"].(float64), Y: pair["y"].(float64)}
+			xVal, xOk := pair["x"].(float64)
+			yVal, yOk := pair["y"].(float64)
+			if !xOk || !yOk {
+				return false
+			}
+
+			point := Point2D{X: xVal, Y: yVal}
 			points = append(points, point)
 		}
 
@@ -135,9 +147,7 @@ func IsPolytgon(points []Point2D) bool {
 }
 
 func (antn *Annotation) IsValidAnnotation() bool {
-	fmt.Println(antn.LabelIDs, antn.CreatorID, antn.ObjectID, antn.ProjectID, antn.StudyID, antn.TaskID,
-		antn.IsValidMeta(), antn.IsValidAnnotationType(), antn.IsValidData())
-	if antn.LabelIDs == nil || antn.CreatorID == "" || antn.ProjectID == "" ||
+	if antn.LabelIDs == nil || len(antn.LabelIDs) == 0 || antn.CreatorID == "" || antn.ProjectID == "" ||
 		antn.StudyID == "" || antn.TaskID == "" ||
 		!antn.IsValidMeta() || !antn.IsValidAnnotationType() || !antn.IsValidData() {
 		return false

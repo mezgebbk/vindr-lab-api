@@ -1,0 +1,30 @@
+{
+    "index_patterns": [
+        "vinlab_study_assignments*"
+    ],
+    "template": {
+        "settings": {
+            "number_of_shards": 1,
+            "number_of_replicas": 0
+        },
+        "mappings": {
+            "_source": {
+                "enabled": true
+            },
+            "properties": {
+                "study_instance_uid": { "type": "keyword" },
+                "assignee_id":        { "type": "keyword" },
+                "assignee_username":  { "type": "keyword" },
+                "assigned_by":        { "type": "keyword" },
+                "assigned_at":        { "type": "date" },
+                "priority":           { "type": "keyword" },
+                "notes":              { "type": "text" },
+                "hospital_id":        { "type": "keyword" },
+                "project_id":         { "type": "keyword" },
+                "active":             { "type": "boolean" },
+                "created":            { "type": "long" },
+                "modified":           { "type": "long" }
+            }
+        }
+    }
+}

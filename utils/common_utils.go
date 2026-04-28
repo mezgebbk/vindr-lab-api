@@ -16,7 +16,7 @@ import (
 func ConvertTimeStampToTime(timestamp int64) time.Time {
 	i, err := strconv.ParseInt(strconv.FormatInt(timestamp/1000, 10), 10, 64)
 	if err != nil {
-		panic(err)
+		return time.Now()
 	}
 	return time.Unix(i, 0)
 }

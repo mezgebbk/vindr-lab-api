@@ -31,6 +31,10 @@ type AuthClaim struct {
 	RealmRoles        []string `json:"realm_roles"`
 	EmailVerified     bool     `json:"email_verified"`
 	PreferredUsername string   `json:"preferred_username"`
+	// HospitalID is populated by the Keycloak user-attribute protocol mapper.
+	// Every user must have hospital_id set in Keycloak; missing it results in
+	// HTTP 403 on any Orthanc-backed endpoint.
+	HospitalID string `json:"hospital_id"`
 }
 
 type Account struct {
@@ -38,6 +42,10 @@ type Account struct {
 	Username    string   `json:"username"`
 	SystemRoles []string `json:"system_roles"`
 	ExpTime     int64    `json:"exp_time"`
+	// HospitalID is the tenant identifier extracted from the JWT hospital_id claim.
+	// It is used by the tenant router to direct Orthanc API calls to the
+	// correct per-hospital Orthanc silo.
+	HospitalID string `json:"hospital_id"`
 }
 
 func (object *Account) String() string {
@@ -51,10 +59,18 @@ func (object *AuthClaim) String() string {
 }
 
 func (authClaim *AuthClaim) ConvertAuthClaimToAccount() *Account {
+	// Prefer the custom realm_roles claim (set by vinlab-frontend mapper).
+	// Fall back to realm_access.roles when the token is a UMA RPT (audience
+	// vinlab-backend) which does not carry the custom claim.
+	roles := authClaim.RealmRoles
+	if len(roles) == 0 {
+		roles = authClaim.RealmAccess.Roles
+	}
 	return &Account{
 		ID:          authClaim.Sub,
-		SystemRoles: authClaim.RealmRoles,
+		SystemRoles: roles,
 		ExpTime:     authClaim.Exp,
 		Username:    authClaim.PreferredUsername,
+		HospitalID:  authClaim.HospitalID,
 	}
 }

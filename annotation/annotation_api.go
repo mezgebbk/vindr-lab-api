@@ -167,7 +167,16 @@ func (app *AnnotationAPI) updateAnnotation(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, resp)
 		return
 	}
-	app.antnStore.Update(Annotation{ID: antnID}, updateMap)
+	if err := app.antnStore.Update(Annotation{ID: antnID}, updateMap); err != nil {
+		if err == ErrAnnotationNotFound {
+			resp.ErrorCode = constants.ServerInvalidData
+			c.JSON(http.StatusNotFound, resp)
+			return
+		}
+		resp.ErrorCode = constants.ServerError
+		c.JSON(http.StatusInternalServerError, resp)
+		return
+	}
 
 	c.JSON(http.StatusOK, resp)
 }

@@ -39,9 +39,12 @@ type KeycloakConfig struct {
 }
 
 type UserModel struct {
-	ID       string   `json:"id"`
-	Username string   `json:"username"`
-	Roles    []string `json:"roles"`
+	ID        string   `json:"id"`
+	Username  string   `json:"username"`
+	FirstName string   `json:"first_name"`
+	LastName  string   `json:"last_name"`
+	Email     string   `json:"email"`
+	Roles     []string `json:"roles"`
 }
 
 func (c *KeycloakConfig) NewKeycloakClient() gocloak.GoCloak {
@@ -145,6 +148,15 @@ func (s *KeycloakSession) GetUserDetail(user *gocloak.User, ctx context.Context)
 	}
 	user0.ID = *user.ID
 	user0.Username = *user.Username
+	if user.FirstName != nil {
+		user0.FirstName = *user.FirstName
+	}
+	if user.LastName != nil {
+		user0.LastName = *user.LastName
+	}
+	if user.Email != nil {
+		user0.Email = *user.Email
+	}
 	user0.Roles = make([]string, 0)
 	for _, role := range roles {
 		switch *role.Name {

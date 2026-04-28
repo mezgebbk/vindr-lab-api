@@ -87,7 +87,13 @@ func (app *AccountAPI) GetPermission(c *gin.Context) {
 		return
 	}
 
-	resp.Data = data
+	// Return both permissions and system_roles
+	resp.Data = map[string]interface{}{
+		"data":         data,
+		"system_roles": authInfo.SystemRoles,
+		"id":           authInfo.ID,
+		"username":     authInfo.Username,
+	}
 	c.JSON(http.StatusOK, resp)
 }
 

@@ -121,6 +121,19 @@ func (app *StatsAPI) CreateExportLabel(c *gin.Context) {
 	utils.LogInfo("Create es object")
 	app.labelExportStore.Create(labelExport)
 
+	/* COCO / ML-ready export — hand off to vindr-lab-uploader.  The Python
+	 * service has the tooling (pydicom, Pillow, Orthanc client) needed to
+	 * render DICOMs to PNG, decode brush masks, and build a COCO JSON.
+	 * It runs the work in a FastAPI BackgroundTask and updates the export
+	 * record status directly in ES when done, so we return immediately
+	 * here (same async contract the UI already expects). */
+	if labelExport.Format == "coco" {
+		go app.dispatchCocoExport(labelExport)
+		resp.Data = kvStr2Inf{constants.ParamID: labelExport.ID}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
 	go func() {
 
 		labelGroupIDs := project.LabelGroupIDs
@@ -505,7 +518,19 @@ func (app *StatsAPI) DownloadLabelExport(c *gin.Context) {
 		c.Header("Content-Description", "File Transfer")
 		c.Header("Content-Transfer-Encoding", "binary")
 		c.Header("Content-Disposition", "attachment; filename="+labelExport.FilePath)
-		c.Header("Content-Type", "application/octet-stream")
+		/* Pick a content-type the browser can hand to the OS so the
+		 * downloaded file has a useful icon / extension association.
+		 * Falls back to octet-stream for unknown formats. */
+		switch labelExport.Format {
+		case "coco":
+			c.Header("Content-Type", "application/zip")
+		case "json", "vindr", "":
+			/* "vindr" kept for backward compatibility with any export
+			 * records created by earlier builds. */
+			c.Header("Content-Type", "application/json")
+		default:
+			c.Header("Content-Type", "application/octet-stream")
+		}
 		c.File(localFile.Name())
 		os.Remove(localFile.Name())
 	}
@@ -618,23 +643,22 @@ func (app *StatsAPI) GetAssgineeOfStudy(c *gin.Context) {
 	}
 
 	s, _, err := app.studyStore.Get(nil, fmt.Sprintf("_id:%s", studyID))
-	if err != nil {
-		utils.LogError(err)
-		resp.ErrorCode = constants.ServerError
-		c.JSON(http.StatusInternalServerError, resp)
-		return
-	}
-	if s == nil {
-		resp.ErrorCode = constants.ServerInvalidData
-		c.JSON(http.StatusBadRequest, resp)
+	if err != nil || s == nil {
+		utils.LogDebug("No study found for assignee lookup", studyID)
+		resp.Data = kvStr2Inf{
+			"assignees": []project.ProjectPerson{},
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 
 	p, _, err := app.projectStore.Get(nil, fmt.Sprintf("_id:%s", s.ProjectID))
-	if err != nil {
-		utils.LogError(err)
-		resp.ErrorCode = constants.ServerError
-		c.JSON(http.StatusInternalServerError, resp)
+	if err != nil || p == nil {
+		utils.LogDebug("No project found for assignee lookup", s.ProjectID)
+		resp.Data = kvStr2Inf{
+			"assignees": []project.ProjectPerson{},
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 
@@ -657,4 +681,51 @@ func (app *StatsAPI) GetAssgineeOfStudy(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, resp)
+}
+
+/* dispatchCocoExport — POSTs the in-flight LabelExport record to the Python
+ * uploader service which builds the COCO archive asynchronously.  We do not
+ * wait for the export to finish; the Python side writes status=DONE back to
+ * Elasticsearch when the zip is in MinIO, and the UI picks it up on the next
+ * status poll.  If the HTTP dispatch itself fails we mark the record
+ * FAILED so the UI stops spinning. */
+func (app *StatsAPI) dispatchCocoExport(labelExport LabelExport) {
+	uploaderURL := os.Getenv("UPLOADER_URI")
+	if uploaderURL == "" {
+		uploaderURL = "http://vinlab-uploader:8080"
+	}
+	body := kvStr2Inf{
+		"export_id":  labelExport.ID,
+		"project_id": labelExport.ProjectID,
+		"tag":        labelExport.Tag,
+		"creator_id": labelExport.CreatorID,
+	}
+	bodyBytes, _ := json.Marshal(body)
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	req, err := http.NewRequest("POST", uploaderURL+"/exports/coco", strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		utils.LogError(fmt.Errorf("dispatchCocoExport new request: %s", err))
+		app.markExportFailed(labelExport)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		utils.LogError(fmt.Errorf("dispatchCocoExport POST failed: %s", err))
+		app.markExportFailed(labelExport)
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		utils.LogError(fmt.Errorf("dispatchCocoExport status=%d", res.StatusCode))
+		app.markExportFailed(labelExport)
+		return
+	}
+	utils.LogInfo("COCO export dispatched to uploader for tag=%s", labelExport.Tag)
+}
+
+func (app *StatsAPI) markExportFailed(labelExport LabelExport) {
+	labelExport.Status = "FAILED"
+	app.labelExportStore.Create(labelExport)
 }
